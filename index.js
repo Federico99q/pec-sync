@@ -93,7 +93,7 @@ function checkNewEmailsPromise(imap) {
       const since = new Date();
       since.setDate(since.getDate() - 7);
       
-      imap.search(['UNSEEN', ['SINCE', since]], (err, results) => {
+      imap.search([['SINCE', since]], (err, results) => {
         if (err) return reject(err);
         
         if (!results.length) {
@@ -164,7 +164,7 @@ function checkNewEmails(imap) {
     const since = new Date();
     since.setDate(since.getDate() - 7);
     
-    imap.search(['UNSEEN', ['SINCE', since]], (err, results) => {
+    imap.search([['SINCE', since]], (err, results) => {
       if (err || !results.length) {
         console.log(`📭 Nessuna nuova email (${new Date().toLocaleString('it-IT')})`);
         scheduleNextCheck(imap);
