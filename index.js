@@ -1,6 +1,7 @@
 const Imap = require('imap');
 const { simpleParser } = require('mailparser');
 const fetch = require('node-fetch');
+const http = require('http');
 
 // Configurazione da variabili ambiente Railway
 const CONFIG = {
@@ -9,11 +10,124 @@ const CONFIG = {
   casella_pec_id: process.env.CASELLA_PEC_ID,
   webhook_url: process.env.WEBHOOK_URL,
   webhook_secret: process.env.WEBHOOK_SECRET,
-  check_interval: parseInt(process.env.CHECK_INTERVAL || '300000') // 5 minuti default
+  check_interval: parseInt(process.env.CHECK_INTERVAL || '300000')
 };
 
+let imapConnection = null;
+let lastSyncResult = { success: true, new_emails: 0, timestamp: null };
+
+// Server HTTP per sync manuale
+const server = http.createServer((req, res) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  
+  if (req.method === 'OPTIONS') {
+    res.writeHead(200);
+    res.end();
+    return;
+  }
+
+  if (req.url === '/sync-now' && req.method === 'POST') {
+    console.log('🔄 Sincronizzazione manuale richiesta...');
+    forceSync()
+      .then(result => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(result));
+      })
+      .catch(err => {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: err.message }));
+      });
+  } else if (req.url === '/status') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ 
+      running: true, 
+      email: CONFIG.pec_email,
+      lastSync: lastSyncResult 
+    }));
+  } else {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ service: 'PEC Sync', status: 'running' }));
+  }
+});
+
+const PORT = process.env.PORT || 3000;
+server.listen(PORT, () => {
+  console.log(`🌐 HTTP Server attivo su porta ${PORT}`);
+});
+
+function forceSync() {
+  return new Promise((resolve, reject) => {
+    const imap = new Imap({
+      user: CONFIG.pec_email,
+      password: CONFIG.pec_password,
+      host: 'imaps.pec.aruba.it',
+      port: 993,
+      tls: true,
+      tlsOptions: { rejectUnauthorized: false }
+    });
+
+    imap.once('ready', () => {
+      checkNewEmailsPromise(imap)
+        .then(result => {
+          imap.end();
+          resolve(result);
+        })
+        .catch(err => {
+          imap.end();
+          reject(err);
+        });
+    });
+
+    imap.once('error', reject);
+    imap.connect();
+  });
+}
+
+function checkNewEmailsPromise(imap) {
+  return new Promise((resolve, reject) => {
+    imap.openBox('INBOX', false, (err, box) => {
+      if (err) return reject(err);
+
+      const since = new Date();
+      since.setDate(since.getDate() - 7);
+      
+      imap.search(['UNSEEN', ['SINCE', since]], (err, results) => {
+        if (err) return reject(err);
+        
+        if (!results.length) {
+          lastSyncResult = { success: true, new_emails: 0, timestamp: new Date().toISOString() };
+          return resolve(lastSyncResult);
+        }
+
+        let processed = 0;
+        const total = results.length;
+        
+        const f = imap.fetch(results, { bodies: '', markSeen: true });
+        
+        f.on('message', (msg) => {
+          msg.on('body', (stream) => {
+            simpleParser(stream, async (err, parsed) => {
+              if (!err) await sendToWebhook(parsed);
+              processed++;
+            });
+          });
+        });
+
+        f.once('end', () => {
+          setTimeout(() => {
+            lastSyncResult = { success: true, new_emails: total, timestamp: new Date().toISOString() };
+            resolve(lastSyncResult);
+          }, 1000);
+        });
+      });
+    });
+  });
+}
+
 function connectIMAP() {
-  const imap = new Imap({
+  imapConnection = new Imap({
     user: CONFIG.pec_email,
     password: CONFIG.pec_password,
     host: 'imaps.pec.aruba.it',
@@ -22,22 +136,22 @@ function connectIMAP() {
     tlsOptions: { rejectUnauthorized: false }
   });
 
-  imap.once('ready', () => {
+  imapConnection.once('ready', () => {
     console.log('✅ Connesso a Aruba PEC');
-    checkNewEmails(imap);
+    checkNewEmails(imapConnection);
   });
 
-  imap.once('error', (err) => {
+  imapConnection.once('error', (err) => {
     console.error('❌ Errore IMAP:', err.message);
-    setTimeout(connectIMAP, 60000); // Riprova dopo 1 minuto
+    setTimeout(connectIMAP, 60000);
   });
 
-  imap.once('end', () => {
+  imapConnection.once('end', () => {
     console.log('Connessione chiusa, riconnessione...');
     setTimeout(connectIMAP, 10000);
   });
 
-  imap.connect();
+  imapConnection.connect();
 }
 
 function checkNewEmails(imap) {
@@ -47,7 +161,6 @@ function checkNewEmails(imap) {
       return;
     }
 
-    // Cerca email non lette degli ultimi 7 giorni
     const since = new Date();
     since.setDate(since.getDate() - 7);
     
@@ -60,9 +173,9 @@ function checkNewEmails(imap) {
 
       console.log(`📬 Trovate ${results.length} nuove email`);
       
-      const fetch = imap.fetch(results, { bodies: '', markSeen: true });
+      const f = imap.fetch(results, { bodies: '', markSeen: true });
       
-      fetch.on('message', (msg) => {
+      f.on('message', (msg) => {
         msg.on('body', (stream) => {
           simpleParser(stream, async (err, parsed) => {
             if (err) return console.error('Errore parsing:', err);
@@ -71,7 +184,7 @@ function checkNewEmails(imap) {
         });
       });
 
-      fetch.once('end', () => {
+      f.once('end', () => {
         scheduleNextCheck(imap);
       });
     });
